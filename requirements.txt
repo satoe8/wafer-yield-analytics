@@ -1,0 +1,13 @@
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+scikit-learn>=1.3        # includes sklearn.cluster.HDBSCAN
+scikit-image>=0.22       # Radon transform
+lightgbm>=4.0
+torch>=2.2
+matplotlib>=3.8
+pyarrow>=14
+pytest>=8.0
+# Optional (nicer 2-D projection for discovery; falls back to PCA if unavailable):
+# umap-learn>=0.5.5
+# hdbscan>=0.8.33   (sklearn's HDBSCAN is used if this is absent)

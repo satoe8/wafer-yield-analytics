@@ -1,0 +1,9 @@
+data/processed/*
+!data/processed/.gitkeep
+data/raw/LSWMD.pkl
+data/raw/*.pkl
+.venv/
+__pycache__/
+*.pt
+.pytest_cache/
+artifacts/
