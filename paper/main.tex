@@ -1,0 +1,791 @@
+% =====================================================================
+%  Self-Supervised Masked Autoencoding and Native-Resolution
+%  Good-Die-in-Bad-Cluster Screening for Semiconductor Wafer Yield Analytics
+%
+%  Every number in this file is taken from the run artifacts of the
+%  wafer-yield-analytics repository (artifacts/lswmd/*, reports/
+%  yield_analytics_report.md) or from src/config.py defaults.
+%  Build:  pdflatex main && bibtex main && pdflatex main && pdflatex main
+% =====================================================================
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{codecomment}{RGB}{0,114,178}
+\definecolor{codekw}{RGB}{155,28,28}
+\lstdefinestyle{py}{
+  language=Python,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecomment}\itshape,
+  stringstyle=\color{black!70},
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{black!25},
+  numbers=left, numberstyle=\tiny\color{black!50}, numbersep=4pt,
+  xleftmargin=10pt, framexleftmargin=10pt,
+  breaklines=true, breakatwhitespace=true, columns=fullflexible,
+  keepspaces=true, showstringspaces=false, tabsize=4,
+  captionpos=b
+}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\Yraw}{Y_{\mathrm{raw}}}
+\newcommand{\Yrel}{Y_{\mathrm{rel}}}
+
+\begin{document}
+
+\title{Self-Supervised Masked Autoencoding and Native-Resolution Good-Die-in-Bad-Cluster Screening for Semiconductor Wafer Yield Analytics}
+
+\author{\IEEEauthorblockN{Elliott Kaito Sato}
+\IEEEauthorblockA{Elmore Family School of Electrical and Computer Engineering\\
+Purdue University, West Lafayette, IN, USA\\
+satoe@coremux.dev}}
+
+
+\maketitle
+
+% ---------------------------------------------------------------------
+\begin{abstract}
+Wafer-map analytics on the public WM-811K dataset are usually framed as supervised
+image classification. That framing leaves out three things that matter in high-volume
+manufacturing. First, 78.7\% of the wafers carry no label. Second, wafers from the same
+lot share process signatures, so wafer-level random splits can overstate accuracy.
+Third, electrical yield counts every passing die as good, even when the die sits inside
+a failing cluster. We present an open, modular pipeline that addresses each gap.
+(i)~Ingestion keeps all 811,454 valid wafers (172,948 labeled, 638,506 unlabeled). It
+builds lot-grouped, class-stratified splits and resizes maps to $64\times64$ with a
+categorical, area-exact rule. (ii)~A 2.96M-parameter Vision-Transformer masked
+autoencoder (MAE) is pretrained on 776,155 wafers from non-test lots. Its loss is a
+cross-entropy over hidden, on-wafer pixels only. (iii)~A native-resolution
+Good-Die-in-Bad-Cluster (GDBC) screen uses exact integer neighbour counts to compute a
+reliability-adjusted yield. On the lot-disjoint test set (three seeds), the fine-tuned
+MAE reaches 0.838 macro-F1 and 95.2\% accuracy, against 0.787 for a LightGBM
+domain-feature baseline and 0.750 for random initialisation. With 1\% of the labels,
+pretraining adds 21.5 macro-F1 points over random initialisation, though it does not
+beat LightGBM there. GDBC screening shows up to 18.7 percentage points of latent yield
+loss (\textit{Random} class). A Benjamini--Hochberg excursion test flags 1,079 of
+16,260 held-out lots, and HDBSCAN on MAE embeddings finds 223 clusters.
+\end{abstract}
+
+\begin{IEEEkeywords}
+wafer map, WM-811K, self-supervised learning, masked autoencoder, yield, reliability screening, good die in bad cluster, excursion detection, HDBSCAN
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+After front-end processing, every die on a wafer is electrically probed, which gives a
+\emph{wafer map}: a grid in which each die is off-wafer, passing, or failing. Failing
+dies are seldom scattered uniformly. They form spatial signatures that process engineers
+read as fingerprints of root causes. WM-811K~\cite{wu2015wafer} labels nine such
+classes. \textit{Center} and \textit{Donut} patterns are commonly associated with
+radial non-uniformity in deposition, spin-coat or thermal steps. \textit{Edge-Ring} is
+associated with edge-exclusion, etch and chemical-mechanical-polishing (CMP) uniformity
+or edge-bead effects. \textit{Edge-Loc} and \textit{Loc} are associated with localized
+particles or lithography issues. \textit{Scratch} is associated with wafer handling or
+CMP slurry. \textit{Random} is associated with diffuse contamination, and
+\textit{Near-full} with gross process failure. The ninth class, \textit{none}, contains
+no recognized pattern. Fig.~\ref{fig:gallery} shows labeled examples of each class.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{wafer_gallery.png}
+  \caption{Labeled WM-811K wafers for all nine classes, rendered from the $64\times64$ categorical die-code tensors produced by the ingestion stage (pass = blue, fail = red).}
+  \label{fig:gallery}
+\end{figure*}
+
+Automated classification of these signatures has been studied extensively on
+WM-811K~\cite{wu2015wafer,nakazawa2018wafer,saqlain2019voting,kahng2021self}. Three
+gaps between the common formulation and the needs of a high-volume-manufacturing (HVM)
+yield organization motivate this work:
+
+\begin{enumerate}
+  \item[(a)] \textbf{Unlabeled data.} After filtering, 638,506 of the 811,454 wafers
+  (78.7\%) have an empty failure-type field. A purely supervised pipeline discards
+  them, although they are the bulk of the fab's own data.
+  \item[(b)] \textbf{Lot-level leakage.} Wafers of one lot share tools, recipes and
+  time windows, and often share a spatial signature. A wafer-level random split puts
+  sibling wafers on both sides of the train/test boundary. Test accuracy then measures
+  recognition of a lot that was seen in training, not generalization to a new lot.
+  \item[(c)] \textbf{Latent reliability risk.} Electrical yield counts every passing die
+  as good. A die that passes but is surrounded by failing neighbours is more likely to
+  carry a latent defect. Industrial \emph{good-die-in-bad-cluster} (GDBC) or
+  ``bad-neighbourhood'' rules screen such dies, and per-die yield ignores them.
+\end{enumerate}
+
+This paper documents an open-source, CLI-driven pipeline that addresses all three
+gaps. Our contributions are:
+\begin{itemize}
+  \item A \textbf{leak-controlled ingestion and split protocol}. Splits are grouped by
+  \code{lotName} and stratified by class. Every wafer from a test lot, labeled or not,
+  is excluded from self-supervised pretraining. Resizing is categorical and area-exact,
+  so wafer edges stay sharp and one-die-wide scratches survive downsampling.
+  \item A \textbf{wafer-specific masked autoencoder}. A 2.96M-parameter ViT-MAE masks
+  60\% of the \emph{valid} (on-wafer) patches and is trained with a cross-entropy
+  restricted to hidden on-wafer pixels. It is pretrained on 776,155 wafers. We evaluate
+  it in a 1/5/10/100\% label-efficiency study over three seeds against random
+  initialization and a LightGBM domain-feature baseline.
+  \item A \textbf{native-resolution GDBC screen}. It uses exact integer neighbour counts
+  in $3\times3$ and $5\times5$ windows and reports per-class \emph{latent yield loss},
+  the gap between raw electrical yield and reliability-adjusted yield.
+  \item \textbf{Fab-facing analytics} built on the learned representation: Grad-CAM and
+  attention-rollout attribution, Benjamini--Hochberg-controlled lot-excursion detection
+  with a consecutive-wafer run test, and UMAP + HDBSCAN sub-defect discovery. All of
+  them are produced by one reproducible report stage.
+\end{itemize}
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Hand-crafted spatial features.} Wu \emph{et al.}~\cite{wu2015wafer} released
+WM-811K together with a feature set that combines Radon-transform projections,
+geometric descriptors of the most salient failure region, and density features, used
+with a support-vector classifier. Later work combined such features in ensembles of
+classical learners~\cite{saqlain2019voting}. Gradient-boosted decision trees
+(GBDT)~\cite{ke2017lightgbm} suit these tabular descriptors well. They train fast, cope
+with class imbalance through re-weighting, and their feature importances can be read by
+engineers. Our LightGBM baseline follows this tradition (Section~\ref{sec:lgbm}).
+
+\textbf{Supervised deep models.} Convolutional networks trained directly on wafer
+maps~\cite{nakazawa2018wafer} remove the need for feature engineering and extend to
+mixed-type patterns~\cite{kyeong2018classification,wang2020deformable}. Vision
+Transformers~\cite{dosovitskiy2021image} treat the map as a sequence of patches.
+Supervised models of either kind still depend on the labeled subset and are usually
+evaluated on wafer-level splits.
+
+\textbf{Self-supervised wafer representations.} Contrastive pretraining has been
+applied to wafer bin maps to reduce labeling cost~\cite{kahng2021self}, building on
+general frameworks such as SimCLR~\cite{chen2020simple}. Masked autoencoders
+(MAE)~\cite{he2022masked} reconstruct randomly masked image patches from a sparse set of
+visible patches and need no hand-designed augmentation invariances. Wafer maps differ
+from natural images in two ways. They are categorical (off/pass/fail), and a large
+fraction of each $64\times64$ canvas lies outside the wafer. We therefore restrict both
+masking and the reconstruction loss to the wafer itself (Section~\ref{sec:mae}).
+
+\textbf{Explainability, excursion control and discovery.}
+Grad-CAM~\cite{selvaraju2017grad} and attention rollout~\cite{abnar2020quantifying}
+give spatial attributions for convolutional and transformer classifiers. Lot-level
+monitoring uses statistical tests, and testing thousands of lots at once requires
+multiple-comparison control such as the Benjamini--Hochberg false discovery rate
+(FDR)~\cite{benjamini1995controlling}. Density-based hierarchical clustering
+(HDBSCAN~\cite{campello2013density}) on a UMAP~\cite{mcinnes2018umap} projection finds
+clusters of varying density and leaves outliers as noise. These properties suit the
+search for sub-families within a broad defect class.
+
+% =====================================================================
+\section{System Architecture and Methodology}
+\label{sec:method}
+
+The pipeline is exposed as \code{python main.py \{ingest, pretrain, train, discover,
+report\}}. Fig.~\ref{fig:arch} summarizes the data flow. The global seed is 42.
+
+\begin{figure}[t]
+\centering
+\footnotesize
+\setlength{\fboxsep}{3pt}
+\begin{tabular}{c}
+\fbox{\parbox{0.9\columnwidth}{\centering \code{LSWMD.pkl} (811,457 maps)}}\\[-1pt]
+$\downarrow$ \code{ingest.py}: parse labels, drop 3 corrupt maps,\\[-2pt]
+native-res.\ yield + GDBC, $64\times64$ categorical resize, lot-grouped splits\\[1pt]
+\fbox{\parbox{0.9\columnwidth}{\centering 811,454 wafers: 172,948 labeled / 638,506 unlabeled}}\\[1pt]
+$\swarrow$ \hspace{0.32\columnwidth} $\searrow$\\
+\fbox{\parbox{0.42\columnwidth}{\centering \code{features.py}\\ LightGBM baseline}}\hspace{0.03\columnwidth}%
+\fbox{\parbox{0.42\columnwidth}{\centering \code{ssl\_mae.py}\\ MAE on 776,155 non-test-lot wafers}}\\[1pt]
+\hspace{0.45\columnwidth}$\downarrow$\\
+\fbox{\parbox{0.9\columnwidth}{\centering \code{models.py} fine-tune + Grad-CAM $\rightarrow$ \code{evaluate.py} (label efficiency, excursions)\\ \code{discovery.py} embeddings $\rightarrow$ UMAP $\rightarrow$ HDBSCAN $\rightarrow$ prototypes}}\\[1pt]
+$\downarrow$ \code{report.py}\\
+\fbox{\parbox{0.9\columnwidth}{\centering \code{reports/yield\_analytics\_report.\{html,md\}}}}
+\end{tabular}
+\caption{Pipeline data flow. The test lots never enter MAE pretraining, and model selection uses only the validation split.}
+\label{fig:arch}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\subsection{Leak-Free Data Ingestion and Categorical Area-Preserving Resizing}
+\label{sec:ingest}
+
+\textbf{Parsing and filtering.} \code{LSWMD.pkl} holds 811,457 wafer maps with die
+codes $0$ (off-wafer), $1$ (pass) and $2$ (fail). The \code{failureType} field is a
+nested object array (\emph{e.g.}, \code{array([['Center']])}). It is recursively
+unwrapped and matched case-insensitively against the nine class names. A map is
+dropped if it is not two-dimensional, if either side is shorter than 10 dies, or if it
+has no passing or failing die. Rows with an unrecognized label string are also dropped.
+Three maps were removed, leaving \textbf{811,454 wafers}. Of these, \textbf{172,948}
+are labeled. The other \textbf{638,506} have an empty label and are kept with label
+$-1$ for self-supervised learning.
+
+\textbf{Lot-grouped splits.} Only labeled wafers are split. We use scikit-learn's
+\code{StratifiedGroupKFold}~\cite{pedregosa2011scikit} with groups $=$
+\code{lotName}, stratification on the class, and \code{shuffle=True}. The first fold
+of a $k=\mathrm{round}(1/0.15)=7$ split (seed 42) is the test set. The first fold of a
+$k=\mathrm{round}(1/(0.15/0.85))=6$ split of the remainder (seed 43) is the validation
+set. The result is \textbf{123,540 train / 24,711 val / 24,697 test} wafers. An
+assertion in \code{make\_splits} checks that no \code{lotName} appears in more than one
+split.
+
+\textbf{SSL pool.} The self-supervised pool contains every wafer, labeled or not, whose
+lot does \emph{not} appear in the test split. The 1,544 test lots contain 35,299 wafers
+(24,697 labeled and 10,602 unlabeled), and all of them are excluded. This leaves
+\textbf{776,155} wafers for pretraining. Labels are never read during pretraining.
+
+\textbf{Categorical area-exact resize.} Wafer maps vary in size, so each is mapped to
+$64\times64$. Output row $r$ covers source rows
+$[\lfloor r H/64\rfloor, \lceil (r+1)H/64\rceil)$, with at least one row per box;
+columns are handled the same way. Box sums of the on-wafer indicator $v$ and fail
+indicator $f$ come from an integral image, so they are exact. For box $B$ with area
+$|B|$:
+\begin{align}
+  \text{on-wafer}(B) &\iff \textstyle\sum_{B} v \ \ge\ 0.5\,|B|, \label{eq:on}\\
+  \text{fail}(B) &\iff \text{on-wafer}(B) \wedge \textstyle\sum_{B} f \ \ge\ 0.3 \sum_{B} v. \label{eq:fail}
+\end{align}
+The output stays strictly categorical (no interpolation), so the wafer edge is never
+blurred. The fail threshold of 0.3 is below a majority, so a one-die-wide scratch that
+covers only part of a box still survives downsampling. Each map becomes a
+$(3,64,64)$ tensor of indicator channels
+$[\code{is\_wafer\_mask}, \code{is\_pass\_die}, \code{is\_fail\_die}]$.
+
+Yield and GDBC statistics (Section~\ref{sec:gdbc}) are computed on the
+\emph{native-resolution} map \emph{before} resizing, so screening is not affected by
+resampling.
+
+% ---------------------------------------------------------------------
+\subsection{Native-Resolution GDBC Latent Reliability Screening}
+\label{sec:gdbc}
+
+Let $c(i)\in\{0,1,2\}$ be the code of die $i$. The counts are
+$N_{\text{pass}}=|\{i:c(i)=1\}|$ and $N_{\text{fail}}=|\{i:c(i)=2\}|$, and the raw
+electrical yield is
+\begin{equation}
+  \Yraw = \frac{N_{\text{pass}}}{N_{\text{pass}} + N_{\text{fail}}}.
+  \label{eq:yraw}
+\end{equation}
+For an odd window size $k\in\{3,5\}$, let $\mathcal{W}_k(i)$ be the $k\times k$
+neighbourhood of die $i$ \emph{excluding $i$ itself}. Positions beyond the array
+boundary count as off-wafer (zero padding). The valid- and failing-neighbour counts are
+\begin{equation}
+  n^{(k)}_{v}(i) = \!\!\sum_{j\in\mathcal{W}_k(i)}\!\! \mathbb{1}[c(j)>0],\qquad
+  n^{(k)}_{f}(i) = \!\!\sum_{j\in\mathcal{W}_k(i)}\!\! \mathbb{1}[c(j)=2].
+\end{equation}
+Both are computed by a 2-D convolution with an all-ones kernel whose centre is zero,
+then rounded to integers. A die is GDBC-flagged in window $k$ when
+\begin{equation}
+  c(i)=1 \ \wedge\ n^{(k)}_{v}(i) \ge m \ \wedge\ n^{(k)}_{f}(i) > \tau\, n^{(k)}_{v}(i),
+  \label{eq:gdbc}
+\end{equation}
+with $\tau=0.5$ and $m=\code{min\_valid\_neighbors}=1$. The comparison is strict and
+uses integer counts. A die with exactly 4 of 8 failing neighbours is therefore
+\emph{not} flagged, and floating-point error at the boundary cannot flip a decision.
+Off-wafer neighbours are left out of both counts, so edge dies are judged only on the
+neighbours they actually have. The final flag is the union over both windows,
+$G = G^{(3)}\cup G^{(5)}$, with $N_{\text{GDBC}}=|G|$. The reliability-adjusted yield
+is
+\begin{equation}
+  \Yrel = \frac{N_{\text{pass}} - N_{\text{GDBC}}}{N_{\text{pass}} + N_{\text{fail}}},
+  \label{eq:yrel}
+\end{equation}
+and the per-class \emph{latent yield loss} is
+$100\cdot(\overline{\Yraw}-\overline{\Yrel})$ percentage points, where the bars are
+averages over the wafers of that class. Listing~\ref{lst:gdbc} shows the core of the
+implementation.
+
+\begin{lstlisting}[style=py, caption={Exact-integer GDBC screening (\code{src/yield\_metrics.py}, excerpt).}, label={lst:gdbc}, float=t]
+def _neighbour_counts(maps, k):
+    """Integer counts of valid and failing neighbours
+    in a k x k window (centre excluded)."""
+    kern = np.ones((k, k), dtype=np.float32)
+    kern[k // 2, k // 2] = 0.0
+    kern = kern.reshape((1,) * (maps.ndim - 2) + (k, k))
+    valid = (maps > OUTSIDE).astype(np.float32)
+    fail = (maps == FAIL).astype(np.float32)
+    n_valid = np.rint(ndimage.convolve(valid, kern,
+        mode="constant", cval=0.0)).astype(np.int32)
+    n_fail = np.rint(ndimage.convolve(fail, kern,
+        mode="constant", cval=0.0)).astype(np.int32)
+    return n_valid, n_fail
+
+def gdbc_mask(maps, k=3, thr=0.5, min_valid_neighbors=1):
+    maps = np.asarray(maps)
+    n_valid, n_fail = _neighbour_counts(maps, k)
+    return ((maps == PASS)
+            & (n_valid >= min_valid_neighbors)
+            & (n_fail > thr * n_valid))  # strict: 4/8 not flagged
+\end{lstlisting}
+
+% ---------------------------------------------------------------------
+\subsection{Self-Supervised Masked Autoencoder}
+\label{sec:mae}
+
+\textbf{Encoder.} The $(3,64,64)$ tensor is split into $8\times8$ patches, giving an
+$8\times8$ grid of $N=64$ tokens. A strided convolution embeds each patch into
+$d=192$ dimensions, and a fixed 2-D sine--cosine positional embedding is added. The
+encoder has 6 pre-norm transformer blocks (4 heads, MLP ratio 4, GELU), followed by a
+final LayerNorm. A patch is \emph{valid} if any of its pixels is on the wafer
+(max-pool of the \code{is\_wafer\_mask} channel).
+
+\textbf{Valid-patch masking.} For each wafer with $n_v$ valid patches,
+$n_m=\mathrm{round}(0.6\,n_v)$ valid patches are masked. The remaining
+$\max(1, n_v-n_m)$ are visible. Background-only patches are always excluded from the
+encoder because they carry no information. The sets of visible tokens differ in size
+from wafer to wafer, and a key-padding mask in attention handles the ragged batch.
+
+\textbf{Decoder.} The encoder output is projected to 96 dimensions. A learned mask
+token is inserted at every non-visible position and sine--cosine positional embeddings
+are added. Two transformer blocks (2 heads) and a linear layer then predict
+$8\cdot8\cdot2$ logits per patch, a (pass, fail) pair for every pixel.
+Table~\ref{tab:params} gives the parameter counts of the checkpoint.
+
+\textbf{On-wafer masked loss.} Let $S$ be the set of pixels that lie in a masked patch
+\emph{and} have $\code{is\_wafer\_mask}=1$. Let $y_p\in\{0,1\}$ be the fail target of
+pixel $p$ and $\ell_p$ its cross-entropy. Failing pixels are sparse, so they get weight
+$w_p=4$ (\code{fail\_weight}); all others get $w_p=1$:
+\begin{equation}
+  \mathcal{L}_{\text{MAE}} = \frac{\sum_{p\in S} w_p\,\ell_p}{\max\!\left(1,\ \sum_{p\in S} w_p\right)}.
+  \label{eq:mae}
+\end{equation}
+Off-wafer pixels and visible patches add nothing to the loss
+(Listing~\ref{lst:mae}).
+
+\begin{lstlisting}[style=py, caption={Valid-patch masking and on-wafer masked reconstruction loss (\code{src/ssl\_mae.py}, excerpt).}, label={lst:mae}, float=t]
+def random_mask(self, valid, generator=None):
+    B, N = valid.shape
+    noise = torch.rand(B, N, device=valid.device,
+                       generator=generator)
+    noise = noise + 2.0 * (~valid).float()  # background last
+    order = noise.argsort(1)
+    n_valid = valid.sum(1)
+    n_mask = torch.round(self.cfg.mask_ratio
+                         * n_valid.float()).long()
+    n_keep = (n_valid - n_mask).clamp(min=1)
+    ...
+
+def loss_fn(self, logits, x, masked):
+    """Masked CE restricted to is_wafer_mask==1 pixels
+    of masked patches."""
+    pix_masked = self.pixel_mask(masked).float()
+    wafer = x[:, 0]
+    sel = (pix_masked * wafer) > 0.5
+    target = x[:, 2].long()          # 0 = pass, 1 = fail
+    ce = F.cross_entropy(logits, target, reduction="none")
+    w = torch.where(target == 1,
+                    torch.full_like(ce, self.cfg.fail_weight),
+                    torch.ones_like(ce))
+    return (ce * w * sel).sum() / (w * sel).sum().clamp(min=1.0)
+\end{lstlisting}
+
+\textbf{Optimization.} The optimizer is AdamW with learning rate
+$1.5\times10^{-3}$, $\beta=(0.9,0.95)$ and weight decay 0.05. The schedule is linear
+warm-up over the first 10\% of steps, followed by cosine decay. Gradients are clipped
+to norm 1.0, the batch size is 512, and training runs for \textbf{100 epochs}. Each
+batch receives a random dihedral ($D_4$: $90^\circ$ rotations and reflection)
+augmentation. On CUDA the forward pass runs under \code{bfloat16} autocast. The masked
+loss (Eq.~\ref{eq:mae}) fell from 0.5017 in epoch 1 to 0.3646 in epoch 100
+(Fig.~\ref{fig:mae}b). The recorded epoch times sum to 5,459\,s ($\approx$91\,min).
+
+\begin{table}[t]
+\centering
+\caption{Parameter count of the pretrained MAE checkpoint (\code{artifacts/lswmd/mae.pt}).}
+\label{tab:params}
+\small
+\begin{tabular}{lr}
+\toprule
+Component & Parameters \\
+\midrule
+Encoder ($d{=}192$, depth 6, 4 heads) & 2,706,624 \\
+Decoder ($d{=}96$, depth 2, 2 heads) & 254,912 \\
+\midrule
+Total & 2,961,536 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{mae_reconstruction.png}\\[2pt]
+  {\footnotesize (a)}\\[2pt]
+  \includegraphics[width=0.8\columnwidth]{mae_pretrain_curve.png}\\[2pt]
+  {\footnotesize (b)}
+  \caption{(a) MAE reconstruction check: original, 60\%-masked input (grey = hidden patches) and reconstruction, which is shown only on hidden on-wafer pixels. (b) Masked on-wafer cross-entropy over 100 pretraining epochs.}
+  \label{fig:mae}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\subsection{Downstream Classifiers, Attribution, Excursion Detection and Discovery}
+\label{sec:downstream}
+
+\label{sec:lgbm}
+\textbf{LightGBM domain-feature baseline.} \code{features.py} computes 33
+interpretable features from each $64\times64$ map: the fail rate and on-wafer die
+count; fail density in 8 concentric rings (normalized radius); fail density in 8
+angular sectors of the outer band ($r>0.7$) plus their maximum and contrast; three
+Radon-transform statistics over 30 projection angles (peak ratio, angular variance,
+peak-to-mean); five connected-component statistics (count, largest-component share,
+eccentricity, solidity, mean area); and five fail-mass centroid and radial statistics.
+The classifier is a LightGBM model~\cite{ke2017lightgbm} with 300 trees, learning rate
+0.05, 15 leaves, minimum child samples 3, row and column subsampling 0.8, balanced
+class weights, and early stopping after 30 rounds on the validation split.
+
+\textbf{Fine-tuning.} The classifier reuses the encoder with full, unmasked input. It
+mean-pools the tokens of valid patches and applies a head of LayerNorm, Dropout(0.1)
+and a linear layer to 9 classes. The training loss is a focal
+loss~\cite{lin2017focal} with $\gamma=2$ and per-class weights $\alpha_c$:
+\begin{equation}
+  \mathcal{L}_{\text{FT}} = -\frac{1}{B}\sum_{b=1}^{B}\alpha_{y_b}\,(1-p_{b,y_b})^{\gamma}\log p_{b,y_b}.
+\end{equation}
+The weights are inverse frequencies,
+$\alpha_c \propto \min\!\big(N/(C_{\text{present}}\,n_c),\,20\big)$, normalized to mean
+1 over the classes present. AdamW is used with base learning rate $5\times10^{-4}$,
+weight decay 0.05, batch size 128 and gradient clipping at 1.0. The pretrained encoder
+gets a damped learning rate ($0.5\times$). Warm-up covers 10\% of steps, followed by
+cosine decay, and $D_4$ augmentation is applied. The step budget is
+$\max(\text{epochs}\times\text{steps/epoch},\,60)$. The 60-step floor matters at 1\%
+labels, where an epoch has only 10 steps. After each epoch the model is scored by
+validation macro-F1, and the best checkpoint is kept. The random-init control uses the
+same architecture (\code{cfg.mae} is copied from the checkpoint), the same schedule
+and the same data. The only difference is that its encoder learning rate is not
+damped.
+
+\textbf{Grad-CAM and attention rollout.} Grad-CAM~\cite{selvaraju2017grad} hooks the
+last transformer block. For target logit $k$,
+$\mathrm{cam}_k = \mathrm{ReLU}\big(\sum_{d}\bar{g}_d A_{:,d}\big)$, where
+$A\in\mathbb{R}^{64\times192}$ holds the token activations and $\bar{g}_d$ is the
+token-averaged gradient. The resulting $8\times8$ map is bilinearly upsampled to
+$64\times64$, multiplied by \code{is\_wafer\_mask}, and normalized per wafer by its
+maximum. Attention rollout~\cite{abnar2020quantifying} is offered as an alternative
+view: identity-augmented, row-normalized, head-averaged attention matrices are
+multiplied across the 6 blocks.
+
+\textbf{Lot excursion detection.} Excursions are scored only on wafers the classifier
+never trained on: the 24,697 test wafers plus a seeded random sample of 20,000
+unlabeled wafers, 44,697 wafers in total across \textbf{16,260 lots}. A wafer counts
+as defective if the 100\%-label SSL classifier predicts anything other than
+\textit{none}. For each lot with $n$ wafers, $x$ of them defective, the procedure is:
+\begin{enumerate}
+  \item The baseline rate is
+  $p_0=\mathrm{clip}(\mathrm{median}_{\text{lots}}(x/n),\,0.02,\,0.5)$. The median is
+  robust to the excursions themselves. In this run $p_0=0.02$.
+  \item A one-sided binomial test $P(X\ge x\mid n,p_0)$ is run per lot. The $p$-values
+  are adjusted with Benjamini--Hochberg~\cite{benjamini1995controlling}, and a lot gets
+  a rate flag if $q<0.05$ and $x/n>p_0$.
+  \item The longest run of consecutive defective wafers (ordered by
+  \code{waferIndex}) is computed. A lot gets a run flag if that run is at least
+  $r_{\min} = \max\!\big(4,\ \lceil \log(0.002/\tilde n)/\log p_0\rceil\big)$, where
+  $\tilde n$ is the median lot size. In this run $r_{\min}=4$.
+\end{enumerate}
+A lot is an excursion if either flag is set. Each flagged lot is reported with its
+dominant predicted defect class.
+
+\textbf{Sub-defect discovery.} A seeded sample of 20,000 wafers is drawn from the SSL
+pool (no test lots). Their mean-pooled MAE embeddings ($d=192$) are standardized,
+reduced to 32 dimensions with PCA, and projected by UMAP~\cite{mcinnes2018umap}
+($n_\text{neighbors}=15$, $\text{min\_dist}=0$) to 10 dimensions for clustering and to
+2 dimensions for plotting. HDBSCAN~\cite{campello2013density} (minimum cluster size 25,
+min\_samples 5) then assigns clusters, labeling outliers as noise. To find sub-families
+within broad classes, the same procedure runs separately inside \textit{Edge-Ring} and
+\textit{Scratch} with minimum cluster size 12. Class names in these subsets come from
+the label where one exists and from the 100\%-label classifier's prediction otherwise.
+For each cluster, the three members closest to the centroid are saved as prototypes.
+
+% =====================================================================
+\section{Experimental Setup and Results}
+\label{sec:results}
+
+\subsection{Setup}
+All results come from a single end-to-end run on the full WM-811K pickle (dataset tag
+\code{lswmd}). The MAE was pretrained once (seed 42). The label-efficiency sweep
+repeats fine-tuning for seeds 42, 43 and 44. Each seed draws a different
+class-stratified subsample of the \emph{train} split with at least one wafer per class:
+1,236 (1\%), 6,177 (5\%), 12,356 (10\%) and 123,540 (100\%) wafers. Each seed also
+uses a different classifier initialization. Model selection uses only the validation
+split, and every number below is measured on the 24,697-wafer lot-disjoint test split.
+Metrics are macro-F1 and weighted-F1, macro average precision (one-vs-rest PR-AUC
+averaged over classes) and accuracy. All tables report the mean over the three seeds;
+Table~\ref{tab:labeleff} gives the sample standard deviations. The MAE was pretrained
+for 100 epochs with the configuration in Section~\ref{sec:mae}. The number of
+fine-tuning epochs is a command-line argument (\code{-{}-epochs}) that is not stored in
+the run artifacts, so it is not reported here. The software environment has PyTorch
+2.15.0, LightGBM 4.7.0, scikit-learn 1.9.1 and umap-learn 0.6.0. The standalone
+\code{hdbscan} package is not installed, so \code{discovery.py} falls back to
+scikit-learn's HDBSCAN implementation. The GPU is an NVIDIA GeForce RTX 3070.
+
+\subsection{Full-Label Benchmark}
+
+\begin{table}[t]
+\centering
+\caption{Lot-disjoint test benchmark at 100\% labels (mean of seeds 42--44; 24,697 test wafers).}
+\label{tab:bench}
+\small\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccc}
+\toprule
+Model & Macro-F1 & Weighted-F1 & Macro-AP & Accuracy \\
+\midrule
+\code{lightgbm\_features} & 0.787 & 0.941 & 0.886 & 93.2\% \\
+\code{random\_init}       & 0.750 & 0.924 & 0.837 & 90.4\% \\
+\code{ssl\_pretrained}    & \textbf{0.838} & \textbf{0.957} & \textbf{0.919} & \textbf{95.2\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:bench} shows that, with all labels available, the SSL-pretrained
+classifier leads on every metric. Its macro-F1 is 0.051 above the LightGBM baseline and
+0.088 above the identical architecture trained from scratch. Pretraining also reduces
+seed-to-seed variance. The macro-F1 standard deviation is 0.003 for SSL and 0.014 for
+random init, and the accuracy standard deviation is 0.0007 versus 0.038.
+
+Table~\ref{tab:perclass} breaks down the seed-42 SSL classifier, the checkpoint used
+for attribution and excursion scoring (Fig.~\ref{fig:confusion}). The weakest classes
+are \textit{Scratch} (F1 0.546) and \textit{Loc} (F1 0.661). For both, recall (0.778
+and 0.815) is well above precision (0.421 and 0.557). This matches the focal loss and
+inverse-frequency weights, which trade precision for recall on rare classes.
+
+\begin{table}[t]
+\centering
+\caption{Per-class test performance of the seed-42 SSL-pretrained classifier at 100\% labels.}
+\label{tab:perclass}
+\begin{tabular}{lrccc}
+\toprule
+Class & Support & Precision & Recall & F1 \\
+\midrule
+Center    & 614    & 0.790 & 0.967 & 0.870 \\
+Donut     & 80     & 0.852 & 0.863 & 0.857 \\
+Edge-Loc  & 741    & 0.670 & 0.903 & 0.769 \\
+Edge-Ring & 1,383  & 0.963 & 0.979 & 0.971 \\
+Loc       & 513    & 0.557 & 0.815 & 0.661 \\
+Random    & 124    & 0.891 & 0.984 & 0.935 \\
+Scratch   & 171    & 0.421 & 0.778 & 0.546 \\
+Near-full & 21     & 1.000 & 0.905 & 0.950 \\
+none      & 21,050 & 0.996 & 0.958 & 0.977 \\
+\midrule
+Macro avg & 24,697 & 0.793 & 0.906 & 0.837 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.85\columnwidth]{confusion_matrix.png}
+  \caption{Test confusion matrix of the SSL-pretrained classifier (seed 42, 100\% labels). Counts are annotated; colours show row-normalized recall.}
+  \label{fig:confusion}
+\end{figure}
+
+\subsection{Label-Efficiency Ablation}
+
+\begin{table*}[t]
+\centering
+\caption{Label efficiency on the lot-disjoint test set: mean $\pm$ sample std over seeds 42, 43, 44. $n_\text{train}$ is the number of labeled training wafers. Bold marks the best mean in each row and metric.}
+\label{tab:labeleff}
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rr ccc ccc}
+\toprule
+ & & \multicolumn{3}{c}{Macro-F1} & \multicolumn{3}{c}{Macro-AP} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Labels & $n_\text{train}$ & SSL-pretrained & Random init & LightGBM & SSL-pretrained & Random init & LightGBM \\
+\midrule
+1\%   & 1,236   & $0.654 \pm 0.043$ & $0.438 \pm 0.029$ & $\mathbf{0.658} \pm 0.021$ & $0.697 \pm 0.043$ & $0.526 \pm 0.027$ & $\mathbf{0.708} \pm 0.026$ \\
+5\%   & 6,177   & $0.760 \pm 0.005$ & $0.595 \pm 0.021$ & $\mathbf{0.776} \pm 0.015$ & $0.816 \pm 0.011$ & $0.698 \pm 0.005$ & $\mathbf{0.829} \pm 0.016$ \\
+10\%  & 12,356  & $0.781 \pm 0.016$ & $0.658 \pm 0.025$ & $\mathbf{0.803} \pm 0.014$ & $0.840 \pm 0.003$ & $0.753 \pm 0.020$ & $\mathbf{0.855} \pm 0.007$ \\
+100\% & 123,540 & $\mathbf{0.838} \pm 0.003$ & $0.750 \pm 0.014$ & $0.787 \pm 0.005$ & $\mathbf{0.919} \pm 0.004$ & $0.837 \pm 0.010$ & $0.886 \pm 0.001$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{label_efficiency.png}
+  \caption{Test macro-F1 against label fraction for SSL-pretrained, random-init and LightGBM models (lot-disjoint test set).}
+  \label{fig:labeleff}
+\end{figure}
+
+Table~\ref{tab:labeleff} and Fig.~\ref{fig:labeleff} give the label-efficiency
+results. \textbf{MAE pretraining beats random initialization at every label
+fraction.} The mean macro-F1 gain is $+0.215$ at 1\% labels, $+0.165$ at 5\%,
+$+0.123$ at 10\% and $+0.088$ at 100\%. The gap narrows as labels are added, which is
+the expected pattern for a useful pretrained representation. \textbf{Against the
+domain-feature LightGBM, the picture is mixed.} LightGBM has the higher mean macro-F1
+at 1\%, 5\% and 10\% labels, by 0.005, 0.016 and 0.022 respectively. At 1\% the gap is
+smaller than either standard deviation (0.043 and 0.021). The SSL model leads only at
+100\% labels (+0.051). LightGBM also peaks at 10\% labels (0.803) and declines slightly
+at 100\% (0.787). In the low-label regime, then, the 33 hand-designed spatial features
+carry as much class information as the 192-dimensional MAE embedding after fine-tuning.
+The learned representation pulls ahead only once enough labels are
+available to adapt the encoder.
+
+\subsection{Raw versus GDBC-Adjusted Reliable Yield}
+
+\begin{table}[t]
+\centering
+\caption{Per-class raw electrical yield versus GDBC-adjusted reliable yield (all 172,948 labeled wafers, native resolution, $3{\times}3\cup5{\times}5$ windows, $\tau=0.5$, $m=1$). Sorted by latent yield loss.}
+\label{tab:gdbc}
+\small\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrcccc}
+\toprule
+Class & Wafers & $\overline{\Yraw}$ & $\overline{\Yrel}$ & Loss (pts) & GDBC/wafer \\
+\midrule
+Random    & 866     & 0.519 & 0.332 & 18.729 & 210.114 \\
+Near-full & 149     & 0.123 & 0.029 & 9.415  & 76.570 \\
+Donut     & 555     & 0.723 & 0.675 & 4.802  & 61.002 \\
+Center    & 4,294   & 0.768 & 0.735 & 3.209  & 21.616 \\
+Edge-Loc  & 5,189   & 0.817 & 0.794 & 2.336  & 21.684 \\
+Loc       & 3,593   & 0.850 & 0.831 & 1.884  & 17.063 \\
+Edge-Ring & 9,680   & 0.849 & 0.836 & 1.226  & 19.806 \\
+Scratch   & 1,193   & 0.899 & 0.891 & 0.799  & 8.579 \\
+none      & 147,429 & 0.894 & 0.889 & 0.505  & 3.522 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.95\columnwidth]{gdbc_yield.png}
+  \caption{Raw electrical yield versus GDBC-adjusted reliable yield by defect class. The annotation gives the latent yield loss in percentage points.}
+  \label{fig:gdbc}
+\end{figure}
+
+Table~\ref{tab:gdbc} and Fig.~\ref{fig:gdbc} quantify the reliability risk that raw
+yield does not show. \textit{Random} wafers lose the most, \textbf{18.729 points}
+(0.519 to 0.332), with 210.1 GDBC dies per wafer. Their diffuse fail pattern leaves
+many surviving dies inside failing neighbourhoods. \textit{Near-full} loses 9.415
+points. Its absolute number of flagged dies is smaller (76.6 per wafer), but those dies
+make up 75.3\% of the few remaining passing dies. Spatially compact patterns
+(\textit{Donut}, \textit{Center}) cost 3--5 points, edge and local patterns 1--2.5
+points, and thin \textit{Scratch} signatures 0.8 points. Even \textit{none} wafers lose
+0.505 points (3.5 GDBC dies per wafer), so isolated fail clusters exist below the
+threshold at which a pattern label is assigned. Over all 811,454 wafers, mean raw yield
+is 0.903 and mean adjusted yield is 0.893. Of the 8,382,340 flagged dies,
+6,819,016 are flagged by the $3\times3$ window and 4,744,599 by the $5\times5$ window.
+
+\subsection{Explainability}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{gradcam.png}
+  \caption{Grad-CAM attribution of the SSL-pretrained classifier on test wafers of three classes (pairs of wafer and overlay). Brighter regions influenced the predicted class more.}
+  \label{fig:gradcam}
+\end{figure}
+
+Fig.~\ref{fig:gradcam} shows Grad-CAM maps on test wafers from \textit{Scratch},
+\textit{Edge-Ring} and \textit{Donut}. For \textit{Donut} and \textit{Edge-Ring}, the
+attribution falls on the annular fail region and the wafer periphery respectively. For
+\textit{Scratch}, it concentrates on segments of the linear fail track. The heatmaps
+are coarse because they come from an $8\times8$ token grid (Section~\ref{sec:limits}).
+
+\subsection{Lot Excursion Analysis}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{excursion_timeline.png}
+  \caption{Lot-level excursion view. Left: predicted-defect wafers (orange) by wafer index for a sample of lots, with the longest consecutive run boxed. Right: lot defect rate against the 2\% baseline (orange = flagged).}
+  \label{fig:excursion}
+\end{figure}
+
+The procedure of Section~\ref{sec:downstream} flags \textbf{1,079 of 16,260 lots}
+(6.6\%) as excursions. Of the 44,697 scored wafers, 20.6\% are predicted defective. All
+1,079 lots pass the BH-FDR rate test. The 184 lots that also carry a run of at least 4
+consecutive defective wafers are a subset of them, so no lot is flagged by the run test
+alone. Flagged lots range from 2 to 25 wafers (median 3). The dominant predicted
+classes among flagged lots are \textit{Edge-Loc} (343), \textit{Center} (246),
+\textit{Edge-Ring} (159), \textit{Scratch} (143), \textit{Loc} (102), \textit{Random}
+(52), \textit{Near-full} (18) and \textit{Donut} (16). The strongest excursions are
+full 25-wafer lots in which every wafer is predicted defective ($q=1.5\times10^{-40}$),
+mostly with an \textit{Edge-Ring} signature (\emph{e.g.}, lots 2150, 2437, 2495, 2513,
+2514, 2523, 2524). This pattern points to a persistent, lot-wide process condition, not
+random noise (Fig.~\ref{fig:excursion}). Many lots in the scored set hold only a few
+wafers: the median is one, because the unlabeled wafers are subsampled. Many flagged
+lots are therefore small 2--3-wafer lots in which every wafer is defective. These
+should be treated as screening leads for engineering review, not as confirmed process
+events.
+
+\subsection{Unsupervised Sub-Defect Discovery}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.9\textwidth]{discovery_umap.png}
+  \caption{UMAP projections of MAE embeddings coloured by HDBSCAN cluster. Left: 20,000 sampled non-test-lot wafers (223 clusters). Middle and right: separate sub-clustering inside \textit{Edge-Ring} (18 sub-clusters) and \textit{Scratch} (28 sub-clusters).}
+  \label{fig:discovery}
+\end{figure*}
+
+On the 20,000-wafer sample, HDBSCAN finds \textbf{223 clusters} and labels 7.85\% of
+the wafers as noise (Fig.~\ref{fig:discovery}). Non-noise cluster sizes range from 25 to 1,423
+wafers (median 49). Sub-clustering inside broad classes gives \textbf{18
+\textit{Edge-Ring} sub-clusters} (599 wafers, 7.3\% noise) and \textbf{28
+\textit{Scratch} sub-clusters} (922 wafers, 8.9\% noise). In the subsets, labeled
+wafers use their true class and unlabeled wafers their predicted class. Prototype
+wafers nearest each centroid (\code{figures/discovery\_prototypes.png}) let an
+engineer inspect candidate sub-families quickly. WM-811K has no sub-type ground truth,
+so these counts describe how the embedding is structured. They are not a validated
+taxonomy, and the number of clusters depends on the HDBSCAN minimum cluster size.
+
+% =====================================================================
+\section{Limitations, Engineering Trade-offs and Future Work}
+\label{sec:limits}
+
+\textbf{Orientation invariance.} $D_4$ augmentation in both pretraining and
+fine-tuning assumes that a defect's class does not depend on its orientation, and the
+pipeline discards the wafer notch. Some root causes are tied to a direction, for
+example a handling robot that always enters from one side or a scanner-field signature.
+Such orientation-specific causes cannot be told apart. Keeping the notch angle and
+making augmentation optional per class would recover this information.
+
+\textbf{Coarse attribution.} Grad-CAM acts on the final $8\times8$ token grid. Each
+cell covers $8\times8$ resized pixels, which is many native dies on a large wafer. The
+upsampled heatmaps localize regions, not individual dies. Smaller patches, a
+convolutional stem, or gradient-based attribution at the pixel level would sharpen
+them at higher compute cost.
+
+\textbf{Heuristic GDBC thresholds.} The 50\% neighbour-failure threshold and the
+$3\times3$/$5\times5$ windows follow a common rule of thumb. Real screening limits are
+product-specific and should be calibrated against reliability data such as burn-in,
+HTOL or field returns, which WM-811K does not include. The reported latent yield loss
+is therefore an \emph{indicator of exposure}, not a measured reliability
+loss. With $m=1$, an edge die with one or two valid neighbours can be flagged on thin
+evidence, and raising \code{min\_valid\_neighbors} trades sensitivity for robustness.
+
+\textbf{Evaluation scope.} The study uses one pretraining seed, three fine-tuning
+seeds, and the class distribution of a single public dataset in which 85.2\% of labeled
+wafers are \textit{none}. We did not run a wafer-level random-split ablation, so this
+paper does not quantify how much accuracy lot-level leakage would add. Excursion
+detection relies on predicted labels, and lot-level ground truth is not available.
+
+\textbf{Future work.} (i)~Extending the MAE and the classification head to
+\emph{mixed-defect superposition} (multi-label targets, as in mixed-type wafer
+datasets~\cite{wang2020deformable}), where the reconstruction objective may help
+separate overlapping signatures. (ii)~Linking GDBC flags to reliability outcomes to
+learn data-driven, product-specific neighbourhood rules. (iii)~Notch-aware
+augmentation. (iv)~Using discovered sub-clusters as weak labels in active-learning
+loops.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We described a reproducible wafer-yield analytics pipeline for WM-811K. It keeps the
+78.7\% of wafers that have no label, keeps test lots out of every training stage, and
+treats electrical yield as an upper bound on reliable yield. Pretrained on 776,155
+non-test-lot wafers, the 2.96M-parameter wafer MAE reaches 0.838 macro-F1 and 95.2\%
+accuracy at full labels. It beats random initialization at every label fraction
+(+21.5 points at 1\%), while a well-engineered LightGBM feature baseline remains
+competitive, and slightly ahead, at 1--10\% labels. Native-resolution GDBC screening
+puts latent yield loss at up to 18.7 percentage points per class. The same
+representation supports Grad-CAM attribution, FDR-controlled lot-excursion screening
+(1,079 of 16,260 lots flagged), and density-based sub-defect discovery (223 global
+clusters). The code, configuration and report generator are released so that every
+number in this paper can be regenerated.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
